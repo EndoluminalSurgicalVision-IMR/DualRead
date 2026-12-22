@@ -1,0 +1,12 @@
+DualRead — Separating Capability from Confidence:
+Grounded Dual-State Calibration for GRPO-Trained Medical Vision-Language Models
+
+Copyright 2026 The DualRead Authors
+Yangyang Xie, Ke Hao, Jiaqi Liu, Yun Gu and Xinglin Zhang
+
+Licensed under the Apache License, Version 2.0. See the LICENSE file.
+
+The DualRead authors modified the VL-Calibration fork of verl.
+The changes are distributed as patches in experiment/backend/ under Apache 2.0.
+See experiment/backend/LICENSE and docs/third-party.md for attribution, upstream
+revisions, model terms and data sources.

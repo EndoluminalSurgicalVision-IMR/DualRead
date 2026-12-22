@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+message: "Please cite the AAAI 2027 paper when using DualRead."
+title: "Separating Capability from Confidence: Grounded Dual-State Calibration for GRPO-Trained Medical Vision-Language Models"
+type: software
+authors:
+  - family-names: Xie
+    given-names: Yangyang
+  - family-names: Hao
+    given-names: Ke
+  - family-names: Liu
+    given-names: Jiaqi
+  - family-names: Gu
+    given-names: Yun
+  - family-names: Zhang
+    given-names: Xinglin
+repository-code: "https://github.com/EndoluminalSurgicalVision-IMR/DualRead"
+license: Apache-2.0

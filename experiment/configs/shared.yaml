@@ -1,0 +1,85 @@
+# Shared frozen training config.
+# Field names follow the VL-Calibration / veRL backbone; the wrapper resolves and
+# hashes this file merged with a method override and a seed. Do NOT override
+# scientific hyper-parameters on the command line.
+#
+# NOTE: val_freq / save_freq are ceil(N_train / 128). For the frozen SLAKE English
+# train (N=4919) that is ceil(4919/128) = 39. Re-derive if N_train changes.
+
+data:
+  train_files: manifests/slake_train.jsonl@train
+  val_files: manifests/slake_validation.jsonl@validation
+  prompt_key: question
+  answer_key: gold
+  image_key: images
+  max_prompt_length: 4096
+  max_response_length: 256
+  rollout_batch_size: 128
+  val_batch_size: 256
+  shuffle: false                 # invariant: shared precomputed epoch plan is the only ordering
+  seed: 17
+  min_pixels: 262144
+  max_pixels: 1048576
+  filter_overlong_prompts: true
+  format_prompt: configs/prompts/shared_prompt.jinja
+
+algorithm:
+  adv_estimator: grpo
+  disable_kl: true
+  use_kl_loss: false
+  kl_coef: 0.0
+  online_filtering: false
+
+worker:
+  actor:
+    global_batch_size: 128
+    micro_batch_size_per_device_for_update: 8      # -> 4 on OOM
+    micro_batch_size_per_device_for_experience: 16 # -> 8 on OOM
+    max_grad_norm: 1.0
+    clip_ratio_low: 0.2
+    clip_ratio_high: 0.2
+    ppo_epochs: 1                                   # GRPO update epochs per rollout
+    model:
+      model_path: model/qwen3-2B                    # Qwen/Qwen3-VL-2B-Instruct, frozen snapshot
+      enable_gradient_checkpointing: true
+      freeze_vision_tower: false                    # full-parameter incl. vision tower
+      attn_implementation: flash_attention_2
+      dtype: bfloat16
+    optim:
+      lr: 1.0e-6
+      betas: [0.9, 0.95]
+      weight_decay: 1.0e-2
+      lr_warmup_ratio: 0.05
+      lr_schedule: constant
+    fsdp:
+      enable_full_shard: true
+      enable_cpu_offload: false
+    offload:
+      offload_params: false
+      offload_optimizer: false
+  rollout:
+    n: 8
+    temperature: 1.0
+    top_p: 1.0
+    gpu_memory_utilization: 0.65
+    tensor_parallel_size: 1
+    val_override_config:
+      temperature: 0.0
+      top_p: 1.0
+      n: 1
+  reward:
+    reward_type: batch
+
+trainer:
+  total_epochs: 3
+  nnodes: 1
+  n_gpus_per_node: 4
+  val_freq: 39
+  save_freq: 39
+  val_before_train: true
+  save_limit: 6
+
+# Method-agnostic method block; overridden per method.
+method:
+  lambda_cal: 1.0
+  lambda_pair: 0.0

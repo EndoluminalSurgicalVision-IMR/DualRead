@@ -1,0 +1,1278 @@
+--- a/verl/trainer/core_algos.py
++++ b/verl/trainer/core_algos.py
+@@ -18,18 +18,35 @@
+ 
+ class KLController(ABC):
+     kl_coef: float
+-    
++    """KL coefficient."""
+ 
+     @abstractmethod
+     def update(self, current_kl: float, n_steps: int):
+-        
++        """Update kl_coef according to current KL."""
+         ...
+ 
+ 
+ class AdaptiveKLController(KLController):
+-    Fixed KL controller.
+-
+-    Copeid from https://github.com/huggingface/trl/blob/v0.11.0/trl/trainer/utils.py
++    """Adaptive KL controller described in: https://arxiv.org/pdf/1909.08593.pdf
++
++    Copied from https://github.com/huggingface/trl/blob/v0.11.0/trl/trainer/utils.py#L54"""
++
++    def __init__(self, init_kl_coef: float, target_kl: float, horizon: float):
++        self.kl_coef = init_kl_coef
++        self.target = target_kl
++        self.horizon = horizon
++
++    def update(self, current_kl: float, n_steps: int):
++        target = self.target
++        proportional_error = np.clip(current_kl / target - 1, -0.2, 0.2)
++        mult = 1 + proportional_error * n_steps / self.horizon
++        self.kl_coef *= mult
++
++
++class FixedKLController(KLController):
++    """Fixed KL controller.
++
++    Copeid from https://github.com/huggingface/trl/blob/v0.11.0/trl/trainer/utils.py#L72"""
+ 
+     def __init__(self, init_kl_coef: float):
+         self.kl_coef = init_kl_coef
+@@ -46,6 +63,9 @@
+     REINFORCE_PLUS_PLUS = "reinforce_plus_plus"
+     REMAX = "remax"
+     RLOO = "rloo"
++    # Track B, calibration-DCPO (icip-cas/DCPO @ 86922424) segmented credit. Ported here so
++    # the shared backbone can run DCPO faithfully; pinned by tests/test_dcpo_parity.py.
++    CONFIDENCE = "confidence"
+ 
+ 
+ ADV_ESTIMATOR_MAP: dict[str, Any] = {}
+@@ -134,6 +154,92 @@
+     return returns, returns
+ 
+ 
++def _dcpo_grpo_normalize(scores: torch.Tensor, index, eps: float) -> torch.Tensor:
++    """Group normalization, numerically identical to upstream DCPO ``_grpo_normalize``.
++
++    Faithful details that matter (pinned by tests/test_dcpo_parity.py):
++      * ``torch.std()`` is the SAMPLE std (ddof=1). Using the population std scales every
++        advantage by sqrt(n/(n-1)) = 1.069 at G=8.
++      * a singleton group maps to mean=0, std=1, i.e. an UNCENTERED score/(1+eps).
++    """
++    id2scores = defaultdict(list)
++    for i in range(len(scores)):
++        id2scores[index[i]].append(scores[i])
++
++    id2mean, id2std = {}, {}
++    for k, v in id2scores.items():
++        if len(v) == 1:
++            id2mean[k] = torch.tensor(0.0, device=scores.device, dtype=scores.dtype)
++            id2std[k] = torch.tensor(1.0, device=scores.device, dtype=scores.dtype)
++        else:
++            stacked = torch.stack(v)
++            id2mean[k] = stacked.mean()
++            id2std[k] = stacked.std()
++
++    advantages = scores.clone()
++    for i in range(len(scores)):
++        advantages[i] = (scores[i] - id2mean[index[i]]) / (id2std[index[i]] + eps)
++    return advantages
++
++
++@register_adv_estimator(AdvantageEstimator.CONFIDENCE)
++def compute_confidence_outcome_advantage(
++    token_level_rewards: torch.Tensor,
++    response_mask: torch.Tensor,
++    index: torch.Tensor,
++    confidence_pos=None,
++    eps: float = 1e-6,
++    **kwargs,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """calibration-DCPO decoupled reasoning/confidence credit (Track B, plan §5.4).
++
++    Faithful port of icip-cas/DCPO ``compute_confidence_outcome_advantage``:
++      1. split the outcome reward at the confidence token position ``cpos``:
++         confidence_score = reward[cpos]; answer_score = row.sum() - confidence_score;
++      2. GRPO-normalize the answer and confidence streams SEPARATELY within the prompt group;
++      3. splice token-wise: t >= cpos gets the confidence advantage, t < cpos the answer one;
++      4. GRPO is outcome-based, so returns == advantages.
++
++    The loop structure mirrors upstream deliberately: this is a parity-pinned baseline, not a
++    place to be clever. ``confidence_pos`` is supplied by the trainer (see ray_trainer), which
++    owns tokenization.
++    """
++    if confidence_pos is None:
++        raise RuntimeError(
++            "adv_estimator=confidence (DCPO) requires confidence_pos; the trainer must derive "
++            "the confidence-token boundary before computing advantages."
++        )
++    if isinstance(confidence_pos, torch.Tensor):
++        confidence_pos = confidence_pos.long()
++    else:
++        confidence_pos = torch.tensor(confidence_pos, device=token_level_rewards.device).long()
++
++    bs, response_len = token_level_rewards.shape
++
++    answer_scores = torch.zeros(bs, device=token_level_rewards.device,
++                                dtype=token_level_rewards.dtype)
++    confidence_scores = torch.zeros(bs, device=token_level_rewards.device,
++                                    dtype=token_level_rewards.dtype)
++    for i in range(bs):
++        cpos = int(confidence_pos[i].item())
++        confidence_scores[i] = token_level_rewards[i, cpos]
++        answer_scores[i] = token_level_rewards[i].sum() - confidence_scores[i]
++
++    answer_adv = _dcpo_grpo_normalize(answer_scores, index, eps)
++    confidence_adv = _dcpo_grpo_normalize(confidence_scores, index, eps)
++
++    advantages = torch.zeros_like(token_level_rewards)
++    for i in range(bs):
++        cpos = int(confidence_pos[i].item())
++        for t in range(response_len):
++            if not response_mask[i, t]:
++                continue
++            advantages[i, t] = confidence_adv[i] if t >= cpos else answer_adv[i]
++
++    returns = advantages.clone()
++    return advantages, returns
++
++
+ @register_adv_estimator(AdvantageEstimator.RLOO)
+ def compute_rloo_outcome_advantage(
+     token_level_rewards: torch.Tensor, response_mask: torch.Tensor, index: torch.Tensor, **kwargs
+@@ -215,7 +321,7 @@
+     response_mask: torch.Tensor,
+     clip_ratio_low: float,
+     clip_ratio_high: float,
+-    clip_ratio_dual: float,
++    clip_ratio_dual: Optional[float],
+     loss_avg_mode: Literal["token", "seq"],
+     loss_token_mask: Optional[torch.Tensor] = None,
+     loss_type: str = "default",
+@@ -233,13 +339,20 @@
+ 
+     pg_loss = -advantages * ratio
+     pg_loss2 = -advantages * clipped_ratio
+-    pg_loss3 = -advantages * clip_ratio_dual
+-
+     clipped_pg_loss_higher = torch.max(pg_loss, pg_loss2)
+     metrics["pg_clipfrac_higher"] = (pg_loss < pg_loss2).float()
+-    clipped_pg_loss_lower = torch.min(clipped_pg_loss_higher, pg_loss3)
+-    final_pg_loss = torch.where(advantages < 0, clipped_pg_loss_lower, clipped_pg_loss_higher)
+-    metrics["pg_clipfrac_lower"] = (clipped_pg_loss_higher > pg_loss3).float() * (advantages < 0).float()
++    if clip_ratio_dual is None:
++        # Ordinary PPO clipping: there is no additional lower/dual cap for negative
++        # advantages.  Keep the metric key stable and explicitly zero for logging parity.
++        final_pg_loss = clipped_pg_loss_higher
++        metrics["pg_clipfrac_lower"] = torch.zeros_like(advantages)
++    else:
++        pg_loss3 = -advantages * clip_ratio_dual
++        clipped_pg_loss_lower = torch.min(clipped_pg_loss_higher, pg_loss3)
++        final_pg_loss = torch.where(advantages < 0, clipped_pg_loss_lower, clipped_pg_loss_higher)
++        metrics["pg_clipfrac_lower"] = (
++            (clipped_pg_loss_higher > pg_loss3).float() * (advantages < 0).float()
++        )
+ 
+     if loss_token_mask is not None:
+         combined_mask = response_mask * loss_token_mask
+--- a/verl/trainer/data_loader.py
++++ b/verl/trainer/data_loader.py
+@@ -28,6 +28,7 @@
+         max_pixels=config.max_pixels,
+         filter_overlong_prompts=config.filter_overlong_prompts,
+         filter_overlong_prompts_workers=config.filter_overlong_prompts_workers,
++        protocol_phase="train",
+     )
+     if config.shuffle:
+         train_dataloader_generator = torch.Generator()
+@@ -76,6 +77,8 @@
+                 min_pixels=config.min_pixels,
+                 max_pixels=config.max_pixels,
+                 filter_overlong_prompts=config.filter_overlong_prompts,
++                filter_overlong_prompts_workers=config.filter_overlong_prompts_workers,
++                protocol_phase="validation",
+             )
+             
+             if config.val_batch_size == -1:
+@@ -140,6 +143,8 @@
+                 min_pixels=config.min_pixels,
+                 max_pixels=config.max_pixels,
+                 filter_overlong_prompts=config.filter_overlong_prompts,
++                filter_overlong_prompts_workers=config.filter_overlong_prompts_workers,
++                protocol_phase="validation",
+             )
+             
+             if config.val_batch_size == -1:
+@@ -189,6 +194,8 @@
+             min_pixels=config.min_pixels,
+             max_pixels=config.max_pixels,
+             filter_overlong_prompts=config.filter_overlong_prompts,
++            filter_overlong_prompts_workers=config.filter_overlong_prompts_workers,
++            protocol_phase="validation",
+         )
+ 
+         if config.val_batch_size == -1:
+--- a/verl/trainer/main.py
++++ b/verl/trainer/main.py
+@@ -1,9 +1,12 @@
+ 
+ import json
+ import os
++import random
+ from copy import deepcopy
+ 
++import numpy as np
+ import ray
++import torch
+ from omegaconf import OmegaConf
+ 
+ from ..single_controller.ray import RayWorkerGroup
+@@ -20,6 +23,22 @@
+     
+ 
+     def run(self, config: PPOConfig):
++        # Seed orchestration/data code before tokenizer, dataset, or worker construction.
++        # A protocol-v2 run must never fall back to library-default RNG state.
++        if os.environ.get("PROTOCOL_VERSION") == "protocol_v2":
++            required = {
++                "python": "PROTOCOL_V2_PYTHON_SEED",
++                "numpy": "PROTOCOL_V2_NUMPY_SEED",
++                "torch_cpu": "PROTOCOL_V2_TORCH_CPU_SEED",
++            }
++            missing = [env for env in required.values() if os.environ.get(env) is None]
++            if missing:
++                raise RuntimeError(f"PROTOCOL_v2 RNG environment is incomplete: {missing}")
++            random.seed(int(os.environ[required["python"]]))
++            np.random.seed(int(os.environ[required["numpy"]]))
++            torch.manual_seed(int(os.environ[required["torch_cpu"]]))
++            print("[pv2-seed] Runner Python/NumPy/Torch-CPU seeds applied", flush=True)
++
+         print(json.dumps(config.to_dict(), indent=2))
+ 
+         tokenizer = get_tokenizer(
+@@ -112,7 +131,8 @@
+     if not ray.is_initialized():
+         runtime_env = {
+             "env_vars": {
+-                "TOKENIZERS_PARALLELISM": "true",
++                # Prevent a tokenizer thread pool in every Ray child.
++                "TOKENIZERS_PARALLELISM": "false",
+                 "NCCL_DEBUG": "WARN",
+                 "VLLM_LOGGING_LEVEL": "WARN",
+                 "TORCH_NCCL_AVOID_RECORD_STREAMS": "1",
+@@ -121,13 +141,45 @@
+                 "VLLM_ALLREDUCE_USE_SYMM_MEM": "0",
+             }
+         }
+-        ray.init(runtime_env=runtime_env, _node_ip_address="127.0.0.1")
++        # PROTOCOL_v2: propagate PYTHONPATH (so Ray workers load the PATCHED vlcal_protocolv2
++        # verl, not the old fork/site-packages) + the run's protocol env (per-prompt seed,
++        # schedule, method) into every worker. Without this the rollout/actor patches and the
++        # method selection silently do not engage in workers.
++        for _k in ("PYTHONPATH", "PYTHONHASHSEED", "PROTOCOL_VERSION",
++                   "PROTOCOL_V2_EXPERIMENT_SEED", "PROTOCOL_V2_PYTHON_SEED",
++                   "PROTOCOL_V2_NUMPY_SEED", "PROTOCOL_V2_TORCH_CPU_SEED",
++                   "PROTOCOL_V2_TORCH_CUDA_SEED", "PROTOCOL_V2_VLLM_SEED",
++                   "PROTOCOL_V2_SCHEDULE", "PROTOCOL_V2_REGISTRY", "PAIR_METHOD",
++                   "PAIR_LAMBDA_PAIR", "PAIR_TEMPERATURE", "PAIR_MIN_PARTNERS", "PAIR_REQUIRE_META",
++                   "PAIR_FIXED_MARGIN", "PAIR_HINGE_DELTA",
++                   "PROTOCOL_V2_EVIDENCE_DIR", "PROTOCOL_V2_SCHEDULE_SHA256",
++                   "PROTOCOL_V2_RUN_ID", "PROTOCOL_V2_SMOKE",
++                   "PROTOCOL_V2_SKIP_CHECKPOINT"):
++            if os.environ.get(_k) is not None:
++                runtime_env["env_vars"][_k] = os.environ[_k]
++        ray_cpus = int(os.environ.get("PROTOCOL_V2_RAY_NUM_CPUS", "32"))
++        if ray_cpus < 4 or ray_cpus > 64:
++            raise RuntimeError(f"unsafe PROTOCOL_V2_RAY_NUM_CPUS={ray_cpus}; expected 4..64")
++        ray_kwargs = {
++            "runtime_env": runtime_env,
++            "_node_ip_address": "127.0.0.1",
++            "num_cpus": ray_cpus,
++            "include_dashboard": False,
++        }
++        ray_tmpdir = os.environ.get("RAY_TMPDIR")
++        if ray_tmpdir:
++            ray_kwargs["_temp_dir"] = ray_tmpdir
++        ray.init(**ray_kwargs)
+ 
+-    runner = Runner.remote()
+-    ray.get(runner.run.remote(ppo_config))
++    try:
++        runner = Runner.remote()
++        ray.get(runner.run.remote(ppo_config))
+ 
+-    if ppo_config.trainer.ray_timeline is not None:
+-        ray.timeline(filename=ppo_config.trainer.ray_timeline)
++        if ppo_config.trainer.ray_timeline is not None:
++            ray.timeline(filename=ppo_config.trainer.ray_timeline)
++    finally:
++        # Stop only this driver's local Ray context so failed attempts do not leak children.
++        ray.shutdown()
+ 
+ 
+ if __name__ == "__main__":
+--- a/verl/trainer/ray_trainer.py
++++ b/verl/trainer/ray_trainer.py
+@@ -45,6 +45,22 @@
+ )
+ 
+ 
++def _protocol_v2_skip_checkpoint() -> bool:
++    """Return the explicit smoke-only checkpoint policy, rejecting ambiguous states."""
++    raw = os.environ.get("PROTOCOL_V2_SKIP_CHECKPOINT", "0")
++    if raw not in {"0", "1"}:
++        raise RuntimeError(
++            f"invalid PROTOCOL_V2_SKIP_CHECKPOINT={raw!r}; expected explicit 0 or 1")
++    if raw == "0":
++        return False
++    if os.environ.get("PROTOCOL_VERSION") != "protocol_v2":
++        raise RuntimeError("checkpoint skipping is restricted to PROTOCOL_VERSION=protocol_v2")
++    if os.environ.get("PROTOCOL_V2_SMOKE") != "1":
++        raise RuntimeError(
++            "PROTOCOL_V2_SKIP_CHECKPOINT=1 is restricted to an explicit PROTOCOL_V2_SMOKE=1 run")
++    return True
++
++
+ class Role(IntEnum):
+     
+ 
+@@ -109,7 +125,31 @@
+     return data, metrics
+ 
+ 
+-def compute_advantage(data: DataProto, adv_estimator: AdvantageEstimator, gamma: float = 1.0, lam: float = 1.0):
++def compute_advantage(data: DataProto, adv_estimator: AdvantageEstimator, gamma: float = 1.0,
++                      lam: float = 1.0, tokenizer=None):
++    if os.environ.get("PAIR_METHOD", "").lower() == "pair_v3":
++        required = ("pair_v3_answer_scores", "pair_v3_confidence_scores", "responses",
++                    "response_mask")
++        missing = [key for key in required if key not in data.batch]
++        if missing:
++            raise RuntimeError(f"PAIR-v3 dual advantage is missing tensors: {missing}")
++        if tokenizer is None:
++            raise RuntimeError("PAIR-v3 dual advantage requires the frozen tokenizer")
++        from src.protocol.pair_v3 import route_dual_advantages
++        advantages, returns, diagnostics, confidence_mask, answer_mask = route_dual_advantages(
++            data.batch["pair_v3_answer_scores"],
++            data.batch["pair_v3_confidence_scores"],
++            data.non_tensor_batch["uid"],
++            data.batch["responses"],
++            data.batch["response_mask"],
++            tokenizer,
++        )
++        data.batch["advantages"] = advantages
++        data.batch["returns"] = returns
++        data.batch["pair_v3_confidence_mask"] = confidence_mask
++        data.batch["pair_v3_answer_mask"] = answer_mask
++        data.meta_info["pair_v3_advantage_diagnostics"] = diagnostics
++        return data
+     
+     adv_inputs = {
+         "token_level_rewards": data.batch["token_level_rewards"],
+@@ -123,6 +163,21 @@
+ 
+     if "reward_baselines" in data.batch:
+         adv_inputs["reward_baselines"] = data.batch["reward_baselines"]
++
++    # calibration-DCPO (Track B): the segmented estimator needs the confidence-token
++    # boundary. It is a pure function of (responses, response_mask, tokenizer), so the
++    # reward side and this side derive an identical value without extra plumbing -- the
++    # reward manager runs as a Ray remote and cannot hand tensors back on this path.
++    if getattr(adv_estimator, "value", adv_estimator) == "confidence":
++        if tokenizer is None:
++            raise RuntimeError("adv_estimator=confidence (DCPO) requires the frozen tokenizer")
++        from src.protocol.dcpo_boundary import batch_confidence_boundaries
++        adv_inputs["confidence_pos"] = torch.tensor(
++            batch_confidence_boundaries(
++                data.batch["responses"], data.batch["response_mask"], tokenizer
++            ),
++            device=data.batch["token_level_rewards"].device,
++        )
+ 
+     advantages, returns = compute_advantage_return(adv_estimator, **adv_inputs)
+     data.batch["advantages"] = advantages
+@@ -285,6 +340,9 @@
+         self.actor_rollout_ref_wg.init_model()
+ 
+     def _save_checkpoint(self) -> None:
++        if _protocol_v2_skip_checkpoint():
++            raise RuntimeError(
++                "internal error: _save_checkpoint called under smoke skip-checkpoint policy")
+         if self.val_reward_score > self.best_val_reward_score:
+             self.best_val_reward_score = self.val_reward_score
+             self.best_global_step = self.global_step
+@@ -575,15 +633,34 @@
+                 "video_fps": self.config.data.video_fps,
+             }
+             new_batch: DataProto = DataProto.from_single_dict(batch_dict, meta_info=meta_info)
+-            new_batch.non_tensor_batch["uid"] = np.array(
+-                [str(uuid.uuid4()) for _ in range(len(new_batch.batch))], dtype=object
+-            )
++            if os.environ.get("PROTOCOL_VERSION") == "protocol_v2":
++                # The immutable schedule slot is the prompt-group identity.  Random UUIDs
++                # would inject OS entropy into GRPO grouping and make cross-method replay
++                # unauditable even when every documented RNG seed matches.
++                if "schedule_row_id" not in new_batch.non_tensor_batch:
++                    raise RuntimeError(
++                        "PROTOCOL_v2 train batch has no schedule_row_id for deterministic uid")
++                _schedule_ids = [str(value) for value in new_batch.non_tensor_batch["schedule_row_id"]]
++                if any(not value for value in _schedule_ids) or len(set(_schedule_ids)) != len(_schedule_ids):
++                    raise RuntimeError(
++                        "PROTOCOL_v2 schedule_row_id values must be non-empty and unique per prompt batch")
++                new_batch.non_tensor_batch["uid"] = np.asarray(_schedule_ids, dtype=object)
++            else:
++                new_batch.non_tensor_batch["uid"] = np.array(
++                    [str(uuid.uuid4()) for _ in range(len(new_batch.batch))], dtype=object
++                )
+ 
+             gen_batch = new_batch.pop(
+                 batch_keys=["input_ids", "attention_mask", "position_ids"],
+                 non_tensor_batch_keys=["raw_prompt_ids", "multi_modal_data"],
+                 meta_info_keys=["min_pixels", "max_pixels", "video_fps"],
+             )
++            # PROTOCOL_v2 patch #2: expose schedule_row_id + epoch to the rollout worker (for the
++            # per-prompt seed) by COPYING (not popping) from new_batch, so the reward manager
++            # still sees them downstream.
++            for _pv2k in ("schedule_row_id", "epoch"):
++                if _pv2k in new_batch.non_tensor_batch:
++                    gen_batch.non_tensor_batch[_pv2k] = new_batch.non_tensor_batch[_pv2k]
+ 
+             gen_batch_output = self.actor_rollout_ref_wg.generate_sequences(gen_batch)
+ 
+@@ -603,6 +680,22 @@
+ 
+             new_batch = new_batch.repeat(repeat_times=self.config.worker.rollout.n, interleave=True)
+             new_batch = new_batch.union(gen_batch_output)
++
++            # E3 evidence identity: explicitly number the G completions within each immutable
++            # schedule row.  Never infer this later from tensor order after sequence balancing.
++            if "schedule_row_id" in new_batch.non_tensor_batch:
++                _rollout_count = defaultdict(int)
++                _rollout_idx = []
++                for _sid in new_batch.non_tensor_batch["schedule_row_id"]:
++                    _key = str(_sid)
++                    _rollout_idx.append(_rollout_count[_key])
++                    _rollout_count[_key] += 1
++                _expected_g = int(self.config.worker.rollout.n)
++                if any(_n != _expected_g for _n in _rollout_count.values()):
++                    raise RuntimeError(
++                        "PROTOCOL_v2 E3: schedule_row_id does not have exactly G completions: "
++                        f"expected={_expected_g} observed={dict(_rollout_count)}")
++                new_batch.non_tensor_batch["rollout_idx"] = np.asarray(_rollout_idx, dtype=object)
+ 
+             if self.config.algorithm.online_filtering:
+                 reward_tensor, reward_metrics = ray.get(self.reward_fn.compute_reward.remote(new_batch))
+@@ -648,7 +741,14 @@
+                 return batch[: self.config.data.rollout_batch_size * self.config.worker.rollout.n]
+ 
+     def fit(self):
+-        
++        skip_checkpoint = _protocol_v2_skip_checkpoint()
++        if skip_checkpoint:
++            print(
++                "[pv2-checkpoint] smoke policy active: step/final checkpoints will not be saved; "
++                "training, evidence, logging, and validation remain enabled",
++                flush=True,
++            )
++
+         self.logger = Tracker(loggers=self.config.trainer.logger, config=self.config.to_dict())
+         self.global_step = 0
+         main_tqdm = tqdm(range(self.training_steps), desc="Running step", position=0)
+@@ -676,6 +776,17 @@
+                     self.actor_rollout_ref_wg.release_rollout_engine()
+ 
+                 self._balance_batch(batch, metrics=metrics)
++
++                _evidence_dir = os.environ.get("PROTOCOL_V2_EVIDENCE_DIR")
++                _run_identity = {
++                    "protocol_version": os.environ.get("PROTOCOL_VERSION"),
++                    "experiment_seed": os.environ.get("PROTOCOL_V2_EXPERIMENT_SEED"),
++                    "schedule_sha256": os.environ.get("PROTOCOL_V2_SCHEDULE_SHA256"),
++                }
++                if _evidence_dir:
++                    from src.protocol.e3_evidence import capture_completion
++                    capture_completion(batch, _evidence_dir, self.global_step,
++                                       run_identity=_run_identity)
+ 
+                 batch.meta_info["global_token_num"] = torch.sum(batch.batch["attention_mask"], dim=-1).tolist()
+ 
+@@ -729,6 +840,23 @@
+                     if "token_level_scores" not in batch.batch:
+                         reward_tensor, reward_metrics = ray.get(reward_ref)
+                         batch.batch["token_level_scores"] = reward_tensor
++                        if os.environ.get("PAIR_METHOD", "").lower() == "pair_v3":
++                            for source_key, tensor_key in (
++                                ("answer_stream", "pair_v3_answer_scores"),
++                                ("confidence_stream", "pair_v3_confidence_scores"),
++                            ):
++                                values = reward_metrics.get(source_key)
++                                if values is None or len(values) != len(batch):
++                                    raise RuntimeError(
++                                        f"PAIR-v3 reward did not return aligned {source_key}")
++                                batch.batch[tensor_key] = torch.as_tensor(
++                                    values, dtype=torch.float32,
++                                    device=batch.batch["responses"].device,
++                                )
++                        if _evidence_dir:
++                            from src.protocol.e3_evidence import capture_reward
++                            capture_reward(batch, reward_metrics, _evidence_dir, self.global_step,
++                                           run_identity=_run_identity)
+                         reward_metrics = {f"reward/{k}": v for k, v in reduce_metrics(reward_metrics).items()}
+                         metrics.update(reward_metrics)
+ 
+@@ -743,7 +871,20 @@
+                         adv_estimator=self.config.algorithm.adv_estimator,
+                         gamma=self.config.algorithm.gamma,
+                         lam=self.config.algorithm.lam,
++                        tokenizer=self.tokenizer,
+                     )
++                    if os.environ.get("PAIR_METHOD", "").lower() == "pair_v3":
++                        diag = batch.meta_info.get("pair_v3_advantage_diagnostics", {})
++                        for stream in ("answer", "confidence"):
++                            for key, value in diag.get(stream, {}).items():
++                                metrics[f"pair_v3/{stream}_{key}"] = float(value)
++                        for key in ("span_found_rows", "span_fallback_rows", "span_fallback_rate",
++                                    "confidence_token_fraction"):
++                            metrics[f"pair_v3/{key}"] = float(diag.get(key, 0.0))
++                    if _evidence_dir:
++                        from src.protocol.e3_evidence import capture_advantage
++                        capture_advantage(batch, _evidence_dir, self.global_step,
++                                          run_identity=_run_identity)
+ 
+                 if self.use_critic:
+                     with timer("update_critic", timing_raw):
+@@ -755,6 +896,11 @@
+                 if self.config.trainer.critic_warmup <= self.global_step:
+                     with timer("update_actor", timing_raw):
+                         actor_output = self.actor_rollout_ref_wg.update_actor(batch)
++
++                    if _evidence_dir:
++                        from src.protocol.e3_evidence import capture_actor_metrics
++                        capture_actor_metrics(actor_output.non_tensor_batch, _evidence_dir,
++                                              self.global_step, run_identity=_run_identity)
+ 
+                     actor_metrics = reduce_metrics(actor_output.non_tensor_batch)
+                     metrics.update(actor_metrics)
+@@ -771,8 +917,12 @@
+                     metrics.update(val_metrics)
+ 
+                 if self.config.trainer.save_freq > 0 and self.global_step % self.config.trainer.save_freq == 0:
+-                    with timer("save_checkpoint", timing_raw):
+-                        self._save_checkpoint()
++                    if skip_checkpoint:
++                        metrics["protocol/checkpoint_saved"] = 0.0
++                        metrics["protocol/checkpoint_skipped_smoke"] = 1.0
++                    else:
++                        with timer("save_checkpoint", timing_raw):
++                            self._save_checkpoint()
+ 
+             num_gpus = self.resource_pool_manager.get_num_gpus()
+             metrics.update(compute_data_metrics(batch=batch, use_critic=self.use_critic))
+@@ -794,5 +944,7 @@
+ 
+             print(f"Final validation metrics:\n{convert_dict_to_str(unflatten_dict(val_metrics))}")
+ 
+-        if self.config.trainer.save_freq <= 0 or self.global_step % self.config.trainer.save_freq != 0:
++        if (not skip_checkpoint
++                and (self.config.trainer.save_freq <= 0
++                     or self.global_step % self.config.trainer.save_freq != 0)):
+             self._save_checkpoint()
+--- a/verl/utils/dataset.py
++++ b/verl/utils/dataset.py
+@@ -92,6 +92,7 @@
+         max_pixels: Optional[int] = None,
+         filter_overlong_prompts: bool = True,
+         filter_overlong_prompts_workers: int = 16,
++        protocol_phase: Optional[str] = None,
+     ):
+         self.tokenizer = tokenizer
+         self.processor = processor
+@@ -105,6 +106,12 @@
+         self.truncation = truncation
+         self.min_pixels = min_pixels
+         self.max_pixels = max_pixels
++        if protocol_phase is not None:
++            protocol_phase = str(protocol_phase).strip().lower()
++            if protocol_phase not in {"train", "validation"}:
++                raise ValueError(
++                    f"unknown protocol_phase={protocol_phase!r}; expected 'train' or 'validation'")
++        self.protocol_phase = protocol_phase
+ 
+         if "@" in data_path:
+             data_path, data_split = data_path.split("@")
+@@ -198,6 +205,14 @@
+ 
+     def __getitem__(self, index):
+         example: dict = self.dataset[index]
++        if self.protocol_phase is not None:
++            source_phase = example.get("protocol_phase")
++            if source_phase is not None and str(source_phase).strip().lower() != self.protocol_phase:
++                raise RuntimeError(
++                    f"dataset row {index} protocol_phase={source_phase!r} conflicts with "
++                    f"loader role {self.protocol_phase!r}")
++            # Loader role is authoritative and independent of schedule metadata presence.
++            example["protocol_phase"] = self.protocol_phase
+         messages = self._build_messages(example)
+         example.pop(self.prompt_key, None)
+ 
+--- a/verl/workers/actor/config.py
++++ b/verl/workers/actor/config.py
+@@ -72,7 +72,9 @@
+     
+     clip_ratio_high: float = 0.3
+     
+-    clip_ratio_dual: float = 3.0
++    # None disables dual clipping.  Track-A protocol-v2 uses the ordinary symmetric PPO
++    # clipped objective and therefore pins this field to null.
++    clip_ratio_dual: Optional[float] = 3.0
+     
+     loss_avg_mode: str = "token"
+     
+--- a/verl/workers/actor/dp_actor.py
++++ b/verl/workers/actor/dp_actor.py
+@@ -22,6 +22,23 @@
+ from .base import BasePPOActor
+ from .config import ActorConfig
+ 
++try:
++    from src.protocol.confidence_span import confidence_span_mask
++except ImportError:  # pragma: no cover - non-project use of the vendored fork
++    confidence_span_mask = None
++
++
++def _pv2_row_weight(model_inputs, response_mask):
++    """PROTOCOL_v2 patch #3: per-row loss_weight as a device tensor [B] aligned with
++    response_mask (padding rows -> 0.0). Returns None if loss_weight is absent (non-v2 run),
++    so behaviour is byte-identical to the unpatched fork when the schedule metadata is not
++    present."""
++    lw = model_inputs.get("loss_weight", None) if isinstance(model_inputs, dict) else None
++    if lw is None:
++        return None
++    vals = [float(x) for x in lw]
++    return torch.tensor(vals, dtype=response_mask.dtype, device=response_mask.device)
++
+ 
+ try:
+     from flash_attn.bert_padding import index_first_axis, pad_input, rearrange, unpad_input
+@@ -40,7 +57,7 @@
+         actor_optimizer: Optional[torch.optim.Optimizer] = None,
+         tokenizer: Optional[Any] = None,
+     ):
+-        
++
+         super().__init__(config)
+         self.rank = int(os.getenv("RANK", "0"))
+         self.world_size = int(os.getenv("WORLD_SIZE", "1"))
+@@ -54,7 +71,7 @@
+             self.log_probs_from_logits = VF.log_probs_from_logits
+ 
+     def _forward_micro_batch(self, micro_batch: dict[str, torch.Tensor], temperature: float) -> dict[str, torch.Tensor]:
+-        
++
+         input_ids = micro_batch["input_ids"]
+         batch_size, seqlen = input_ids.shape
+         attention_mask = micro_batch["attention_mask"]
+@@ -124,7 +141,7 @@
+                 hidden_states=log_probs.unsqueeze(-1), indices=indices, batch=batch_size, seqlen=seqlen
+             )
+             log_probs = full_log_probs.squeeze(-1)[:, -response_length - 1 : -1]
+-            
++
+             if entropy is not None:
+                 full_entropy = pad_input(
+                     hidden_states=entropy.unsqueeze(-1), indices=indices, batch=batch_size, seqlen=seqlen
+@@ -144,7 +161,7 @@
+             logits.div_(temperature)
+             logits = logits[:, -response_length - 1 : -1, :]
+             log_probs = self.log_probs_from_logits(logits, responses)
+-            
++
+             if getattr(self.config, 'use_on_entropy', False):
+                 dist = Categorical(logits=logits)
+                 entropy = dist.entropy()
+@@ -169,7 +186,7 @@
+ 
+     @torch.no_grad()
+     def compute_log_prob(self, data: DataProto) -> torch.Tensor:
+-        
++
+         self.actor_module.eval()
+ 
+         temperature = data.meta_info["temperature"]
+@@ -196,7 +213,7 @@
+                 entropy_lst.append(output["entropy"])
+ 
+         log_probs = torch.concat(log_probs_lst, dim=0)
+-        
++
+         entropy = None
+         if entropy_lst:
+             entropy = torch.concat(entropy_lst, dim=0)
+@@ -211,7 +228,7 @@
+                 print(f"[TRACE] compute_log_prob: Computing vision entropy for batch size: {data.batch['responses'].shape[0]}")
+             response_ids = data.batch["responses"]
+             response_masks = data.batch.get("response_mask", None)
+-            
++
+             vision_results = batch_compute_vision_entropy(
+                 log_probs,
+                 response_ids,
+@@ -220,13 +237,13 @@
+                 entropy,
+                 debug_samples=2 if self.rank == 0 else 0
+             )
+-            
++
+             vision_entropies = [result[0] for result in vision_results]
+             vision_token_counts = [result[1] for result in vision_results]
+-            
++
+             data.non_tensor_batch["vision_entropy"] = vision_entropies
+             data.non_tensor_batch["vision_token_count"] = vision_token_counts
+-            
++
+             valid_count = sum(1 for e in vision_entropies if e is not None)
+             if self.rank == 0:
+                 print(f"[DEBUG] Stored vision entropy: {valid_count}/{len(vision_entropies)} valid samples")
+@@ -244,7 +261,7 @@
+         weight_min: float = 0.9,
+         weight_max: float = 1.1
+     ) -> torch.Tensor:
+-        
++
+         batch_size, seq_len = kl.shape
+         device = kl.device
+         epsilon = 1e-8
+@@ -280,11 +297,20 @@
+     def update_policy(self, data: DataProto) -> dict[str, Any]:
+         self.actor_module.train()
+ 
++        if not getattr(self, "_pv2_audited", False):
++            import inspect as _insp
++            print(f"[pv2-audit] actor module = {_insp.getfile(type(self))} | "
++                  f"loss_weight in batch = {'loss_weight' in data.non_tensor_batch}", flush=True)
++            self._pv2_audited = True
+         temperature = data.meta_info["temperature"]
+         select_keys = ["input_ids", "attention_mask", "position_ids", "responses", "response_mask"]
+         select_keys.extend(["old_log_probs", "ref_log_probs", "advantages"])
+         non_tensor_select_keys = ["multi_modal_inputs"]
+-        
++        if "loss_weight" in data.non_tensor_batch:
++            non_tensor_select_keys.append("loss_weight")   # PROTOCOL_v2 patch #3
++        if "confidence_only" in data.non_tensor_batch:
++            non_tensor_select_keys.append("confidence_only")
++
+         if self.config.use_on_perception:
+             select_keys.append("aug_log_probs")
+ 
+@@ -296,32 +322,39 @@
+                 mini_batches = tqdm(mini_batches, desc="Train mini-batches", position=1)
+ 
+             for mini_batch in mini_batches:
+-                total_response_tokens = torch.sum(mini_batch.batch["response_mask"])
++                # PROTOCOL_v2 patch #3: weight the global token-normalization denominator by
++                # loss_weight so padding tokens (weight 0) do NOT inflate it and shrink real grads.
++                _rmask_mini = mini_batch.batch["response_mask"]
++                _rw_mini = _pv2_row_weight({**mini_batch.non_tensor_batch}, _rmask_mini)
++                if _rw_mini is not None:
++                    total_response_tokens = torch.sum(_rmask_mini * _rw_mini[:, None])
++                else:
++                    total_response_tokens = torch.sum(_rmask_mini)
+                 dist.all_reduce(total_response_tokens, op=dist.ReduceOp.SUM)
+-                
++
+                 global_min_score, global_max_score = None, None
+-                
++
+                 if self.config.use_advantage_shaping and self.config.use_on_perception:
+                     with torch.no_grad():
+                         mb_old_log_probs = mini_batch.batch["old_log_probs"]
+                         mb_aug_log_probs = mini_batch.batch["aug_log_probs"]
+                         mb_response_mask = mini_batch.batch["response_mask"]
+-                        
++
+                         mb_log_probs_diff = (mb_aug_log_probs - mb_old_log_probs).clamp(-20.0, 20.0)
+                         mb_low_var_kl = (mb_log_probs_diff.exp() - mb_log_probs_diff - 1).contiguous()
+                         mb_low_var_kl = torch.clamp(mb_low_var_kl, min=0.0, max=10.0)
+-                        
++
+                         mb_num_valid_tokens = mb_response_mask.sum(dim=1)
+                         mb_num_valid_tokens_safe = torch.clamp(mb_num_valid_tokens, min=1)
+-                        
++
+                         mb_masked_low_var_kl = mb_low_var_kl * mb_response_mask
+                         mb_sum_low_var_kl = mb_masked_low_var_kl.sum(dim=1)
+-                        
++
+                         all_sensitivity_scores = mb_sum_low_var_kl / mb_num_valid_tokens_safe
+-                        
++
+                         valid_scores_mask = mb_num_valid_tokens > 0
+                         valid_scores = all_sensitivity_scores[valid_scores_mask]
+-                        
++
+                         if valid_scores.numel() > 1:
+                             global_min_score = torch.quantile(valid_scores, 0.0)
+                             global_max_score = torch.quantile(valid_scores, 1.0)
+@@ -346,57 +379,94 @@
+                     output = self._forward_micro_batch(model_inputs, temperature=temperature)
+                     log_probs = output["log_probs"]
+                     entropy = output["entropy"]
+-                    
++
+                     loss_token_mask = None
+-                    
++
++                    # PAIR-v2: candidate-verification rows receive policy-gradient credit only
++                    # on the explicit confidence span.  Ordinary rows and every RLVR/RLCR run
++                    # retain the pre-existing all-response mask byte-for-byte.
++                    _conf_flags = model_inputs.get("confidence_only", None)
++                    if _conf_flags is not None and any(bool(x) for x in _conf_flags):
++                        if confidence_span_mask is None or self.tokenizer is None or response_ids is None:
++                            raise RuntimeError("PAIR-v2 confidence localisation is unavailable")
++                        _open = self.tokenizer.encode("<confidence>", add_special_tokens=False)
++                        _close = self.tokenizer.encode("</confidence>", add_special_tokens=False)
++                        _local = torch.ones_like(response_mask)
++                        _fallbacks = 0
++                        _localized_rows = 0
++                        for _i, _flag in enumerate(_conf_flags):
++                            if not bool(_flag):
++                                continue
++                            _localized_rows += 1
++                            _valid = int(response_mask[_i].sum().item())
++                            _ids = response_ids[_i].detach().cpu().tolist()
++                            _mask, _found = confidence_span_mask(_ids, _valid, _open, _close)
++                            if _found:
++                                _local[_i] = torch.tensor(
++                                    _mask, dtype=response_mask.dtype, device=response_mask.device
++                                )
++                            else:
++                                # Full-response fallback gives the invalid-format penalty a
++                                # recovery path; silently producing an all-zero gradient would
++                                # make malformed outputs absorbing states.
++                                _fallbacks += 1
++                                _local[_i] = response_mask[_i]
++                        loss_token_mask = _local
++                        metrics["actor/confidence_localized_rows"].append(float(_localized_rows))
++                        metrics["actor/confidence_span_fallback_rows"].append(float(_fallbacks))
++                        metrics["actor/confidence_span_token_fraction"].append(
++                            float((response_mask * _local).sum().item())
++                            / max(1.0, float(response_mask.sum().item()))
++                        )
++
+                     if self.config.use_on_entropy:
+                         top_p = self.config.top_p_entropy_tokens
+                         num_valid_tokens = response_mask.sum(dim=1)
+                         k = torch.ceil(num_valid_tokens * top_p).int()
+-                        
++
+                         masked_entropy = entropy.clone()
+                         masked_entropy[~response_mask.bool()] = -float('inf')
+                         sorted_entropy_vals, sorted_indices = torch.sort(masked_entropy, dim=1, descending=True)
+-                        
++
+                         range_tensor = torch.arange(entropy.size(1), device=entropy.device).expand_as(entropy)
+                         rank_mask = range_tensor < k.unsqueeze(1)
+                         top_p_mask = torch.zeros_like(entropy, dtype=torch.bool)
+                         top_p_mask.scatter_(1, sorted_indices, rank_mask)
+                         loss_token_mask = top_p_mask.to(entropy.dtype)
+-                        
++
+                         with torch.no_grad():
+                             if response_mask.sum() > 0:
+                                 metrics["actor/entropy_token_fraction"].append(
+                                     (top_p_mask.sum() / response_mask.sum()).item()
+                                 )
+-                    
++
+                     if self.config.use_on_perception:
+                         top_p = self.config.top_p_perception_tokens
+                         aug_log_probs = model_inputs["aug_log_probs"]
+-                        
++
+                         log_probs_diff = (aug_log_probs - old_log_probs).clamp(-20.0, 20.0)
+                         low_var_kl = (log_probs_diff.exp() - log_probs_diff - 1).contiguous()
+                         low_var_kl = torch.clamp(low_var_kl, min=0.0, max=10.0)
+-                        
++
+                         low_var_kl_for_sort = low_var_kl.clone()
+                         low_var_kl_for_sort[~response_mask.bool()] = -torch.inf
+-                        
++
+                         num_valid_tokens = response_mask.sum(dim=1)
+                         k = torch.ceil(num_valid_tokens * top_p).int()
+-                        
++
+                         sorted_vals, sorted_indices = torch.sort(low_var_kl_for_sort, dim=1, descending=True)
+                         range_tensor = torch.arange(low_var_kl.size(1), device=low_var_kl.device).expand_as(low_var_kl)
+                         rank_mask = range_tensor < k.unsqueeze(1)
+-                        
++
+                         top_p_mask = torch.zeros_like(low_var_kl, dtype=torch.bool)
+                         top_p_mask.scatter_(1, sorted_indices, rank_mask)
+                         top_p_mask = (top_p_mask.bool() & response_mask.bool()).to(log_probs.dtype)
+-                        
++
+                         if loss_token_mask is not None:
+                             loss_token_mask = (loss_token_mask.bool() | top_p_mask.bool()).to(log_probs.dtype)
+                         else:
+                             loss_token_mask = top_p_mask
+-                        
++
+                         with torch.no_grad():
+                             if response_mask.sum() > 0:
+                                 metrics["actor/perception_token_fraction"].append(
+@@ -444,7 +514,12 @@
+                                     metrics["actor/token_shaping_vision_weight_max"].append(vision_weights.max().item())
+ 
+                                     metrics["actor/vision_token_fraction"].append(
+-                                        vision_token_mask.sum().float() / response_mask.sum().float()
++                                        # Vendored-fork repair (2026-07-21): sibling metrics all
++                                        # use .item(); without it this 0-d CUDA tensor reaches
++                                        # np.array() in fsdp_workers.update_actor and crashes
++                                        # ("can't convert cuda:0 tensor to numpy"). Latent in the
++                                        # never-run VL token-shaping path. Re-apply on re-vendor.
++                                        (vision_token_mask.sum().float() / response_mask.sum().float()).item()
+                                     )
+                             else:
+                                 final_weights = token_weights
+@@ -461,7 +536,7 @@
+                             masked_low_var_kl = low_var_kl * response_mask
+                             sum_low_var_kl = masked_low_var_kl.sum(dim=1)
+                             sensitivity_score = sum_low_var_kl / num_valid_tokens_safe
+-                            
++
+                             scaling_factor = torch.ones_like(sensitivity_score)
+                             if global_min_score is not None and global_max_score is not None:
+                                 if (global_max_score - global_min_score) > 1e-6:
+@@ -469,18 +544,34 @@
+                                     valid_scores = sensitivity_score[valid_scores_mask]
+                                     normalized_scores = (valid_scores - global_min_score) / (global_max_score - global_min_score)
+                                     normalized_scores = torch.clamp(normalized_scores, 0.0, 1.0)
+-                                    
++
+                                     target_min = self.config.advantage_scaling_min
+                                     mu_norm = normalized_scores.mean()
+                                     target_max = target_min + (1.0 - target_min) / (mu_norm + 1e-8)
+                                     target_range = target_max - target_min
+                                     mapped_scores = target_min + normalized_scores * target_range
+                                     scaling_factor[valid_scores_mask] = mapped_scores
+-                                    
++
+                                     metrics["actor/scaling_factor_mean"].append(scaling_factor.mean().item())
+-                        
++
+                         advantages = advantages * scaling_factor.unsqueeze(1)
+-                    
++
++                    # PROTOCOL_v2 patch #3: fold per-row loss_weight into the token mask so the
++                    # policy loss + its metrics (via combined_mask) exclude padding (weight 0)
++                    # from BOTH numerator and denominator. A weighted mask is also used for the
++                    # KL / entropy / token-normalization terms below.
++                    _rw = _pv2_row_weight(model_inputs, response_mask)
++                    if _rw is not None:
++                        _wtok = _rw[:, None] * torch.ones_like(response_mask)
++                        loss_token_mask = _wtok if loss_token_mask is None else loss_token_mask * _wtok
++                        weighted_mask = response_mask * _rw[:, None]
++                        # runtime assertion: padding rows (weight 0) contribute exactly 0
++                        _pad_rows = (_rw == 0)
++                        if _pad_rows.any() and float((weighted_mask[_pad_rows]).abs().sum()) != 0.0:
++                            raise RuntimeError("PROTOCOL_v2 patch#3: padding row has non-zero loss mask")
++                    else:
++                        weighted_mask = response_mask
++
+                     pg_loss, pg_metrics = compute_policy_loss(
+                         old_log_probs=old_log_probs,
+                         log_probs=log_probs,
+@@ -499,21 +590,21 @@
+                             ref_log_probs=ref_log_probs,
+                             kl_penalty=self.config.kl_penalty,
+                         )
+-                        kl_loss = average_loss(kld, response_mask, mode=self.config.loss_avg_mode)
++                        kl_loss = average_loss(kld, weighted_mask, mode=self.config.loss_avg_mode)
+                         loss = pg_loss + kl_loss * self.config.kl_coef
+                         metrics["actor/kl_loss"] = kl_loss.detach().item()
+                         metrics["actor/kl_coef"] = self.config.kl_coef
+                     else:
+                         loss = pg_loss
+ 
+-                    loss = loss * torch.sum(response_mask) * self.world_size / total_response_tokens
++                    loss = loss * torch.sum(weighted_mask) * self.world_size / total_response_tokens
+                     loss.backward()
+ 
+                     if self.config.use_entropy_penalty:
+-                        entropy_loss = -VF.masked_mean(log_probs, response_mask)
++                        entropy_loss = -VF.masked_mean(log_probs, weighted_mask)
+                         loss = loss + entropy_loss * self.config.entropy_penalty_coef
+                         metrics["actor/entropy_penalty_coef"] = self.config.entropy_penalty_coef
+-                    
++
+                     batch_metrics = {f"actor/{k}": v for k, v in pg_metrics.items()}
+                     batch_metrics["actor/pg_loss"] = pg_loss.detach().item()
+                     append_to_dict(metrics, batch_metrics)
+--- a/verl/workers/fsdp_workers.py
++++ b/verl/workers/fsdp_workers.py
+@@ -1,5 +1,7 @@
+ 
+ 
++import os
++import random
+ from typing import Literal, Optional, Union, cast
+ 
+ import numpy as np
+@@ -54,6 +56,25 @@
+         role: Literal["actor", "critic", "rollout", "ref", "actor_rollout", "actor_rollout_ref"],
+     ):
+         super().__init__()
++        # Apply the frozen experiment-derived RNG state before distributed/model/optimizer
++        # construction.  Missing wiring fails closed instead of using process defaults.
++        if os.environ.get("PROTOCOL_VERSION") == "protocol_v2":
++            required = {
++                "python": "PROTOCOL_V2_PYTHON_SEED",
++                "numpy": "PROTOCOL_V2_NUMPY_SEED",
++                "torch_cpu": "PROTOCOL_V2_TORCH_CPU_SEED",
++                "torch_cuda": "PROTOCOL_V2_TORCH_CUDA_SEED",
++            }
++            missing = [env for env in required.values() if os.environ.get(env) is None]
++            if missing:
++                raise RuntimeError(f"PROTOCOL_v2 worker RNG environment is incomplete: {missing}")
++            random.seed(int(os.environ[required["python"]]))
++            np.random.seed(int(os.environ[required["numpy"]]))
++            torch.manual_seed(int(os.environ[required["torch_cpu"]]))
++            if not torch.cuda.is_available():
++                raise RuntimeError("PROTOCOL_v2 FSDP worker has no CUDA device")
++            torch.cuda.manual_seed_all(int(os.environ[required["torch_cuda"]]))
++            print("[pv2-seed] FSDP Python/NumPy/Torch CPU+CUDA seeds applied", flush=True)
+         self.config = config
+         self.role = role
+         self._cache = {}
+@@ -184,7 +205,7 @@
+                 model_config.model_path,
+                 config=self.model_config,
+                 torch_dtype=torch_dtype,
+-                attn_implementation="flash_attention_2",
++                attn_implementation="sdpa",
+                 device_map="cpu" if fsdp_config.enable_rank0_init else "cuda",
+                 low_cpu_mem_usage=True,
+                 trust_remote_code=model_config.trust_remote_code,
+@@ -194,7 +215,7 @@
+                 model = AutoClass.from_config(
+                     self.model_config,
+                     torch_dtype=torch_dtype,
+-                    attn_implementation="flash_attention_2",
++                    attn_implementation="sdpa",
+                     trust_remote_code=model_config.trust_remote_code,
+                 )
+ 
+@@ -403,8 +424,13 @@
+ 
+     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
+     def compute_vision_kl(self, data: DataProto):
+-        
+-        from verl.utils.extract_vision_kl import batch_compute_vision_kl
++        # Vendored-fork repair (2026-07-21): upstream imports the nonexistent module
++        # `verl.utils.extract_vision_kl`; `batch_compute_vision_kl` actually lives in
++        # `extract_vision_reverse_kl` (only reference to the wrong name in the fork; signature
++        # + <vision>/</vision> defaults match this call site). The VL vision reverse-KL path
++        # was never exercised in the vendored fork, so this defect was latent. Re-apply if the
++        # VL-Calibration fork is ever re-vendored.
++        from verl.utils.extract_vision_reverse_kl import batch_compute_vision_kl
+         import numpy as np
+         
+         old_log_probs = data.batch.get("old_log_probs", None)
+@@ -558,6 +584,8 @@
+ 
+     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
+     def update_actor(self, data: DataProto):
++        from verl.utils.env_observability import expose_backend_python_in_nvidia_smi, write_worker_env_probe
++        expose_backend_python_in_nvidia_smi("actor_rollout_ref_update_actor"); write_worker_env_probe()
+         assert self._has_actor
+ 
+         self._process_multi_modal_inputs(data)
+@@ -617,6 +645,8 @@
+ 
+     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
+     def generate_sequences(self, prompts: DataProto):
++        from verl.utils.env_observability import expose_backend_python_in_nvidia_smi, write_worker_env_probe
++        expose_backend_python_in_nvidia_smi("actor_rollout_ref_generate"); write_worker_env_probe()
+         assert self._has_rollout
+ 
+         meta_info = {
+@@ -638,6 +668,8 @@
+ 
+     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
+     def compute_log_probs(self, data: DataProto):
++        from verl.utils.env_observability import expose_backend_python_in_nvidia_smi, write_worker_env_probe
++        expose_backend_python_in_nvidia_smi("actor_rollout_ref_compute_log_probs"); write_worker_env_probe()
+         assert self._has_actor
+ 
+         self._process_multi_modal_inputs(data)
+--- a/verl/workers/reward/function.py
++++ b/verl/workers/reward/function.py
+@@ -141,12 +141,53 @@
+                 vision_kl_token_count = data.non_tensor_batch["vision_kl_token_count"][i]
+                 if vision_kl_token_count is not None:
+                     reward_input["vision_kl_token_count"] = vision_kl_token_count
+-                    
++
++            # PROTOCOL_v2 E0: forward the per-row schedule metadata so the common-protocol
++            # reward (verl_adapter) can compute PAIR terms / pad-mask. Additive + backward
++            # compatible: keys absent for non-v2 runs. See src/protocol/dataproto_contract.META_KEYS.
++            for _pk in ("protocol_phase", "split", "schedule_row_id", "epoch",
++                        "uid", "qa_id", "image_id", "family_id",
++                        "answer_type", "pair_id", "partner_id", "loss_weight",
++                        "is_padding", "pair_eligible", "pair_objective",
++                        "candidate_answer", "candidate_correct", "confidence_only",
++                        "request_seed"):
++                if _pk in data.non_tensor_batch:
++                    reward_input[_pk] = data.non_tensor_batch[_pk][i]
++
+             reward_inputs.append(reward_input)
+ 
+         scores = self.reward_fn(reward_inputs)
+         reward_tensor = torch.zeros_like(data.batch["responses"], dtype=torch.float32)
+         reward_metrics = defaultdict(list)
++
++        # calibration-DCPO (Track B): the segmented estimator reads confidence_scores from
++        # token_level_rewards[i, cpos] and answer_scores from the remainder. Placing the
++        # CALIBRATION stream at cpos and the ACCURACY stream anywhere else therefore routes
++        # calibration to the confidence tokens (t >= cpos) and accuracy to the reasoning
++        # tokens (t < cpos) -- the paper's assignment. cpos is recomputed identically in
++        # ray_trainer.compute_advantage (pure function of responses+mask+tokenizer), because
++        # this manager runs as a Ray remote and cannot hand tensors back.
++        if os.environ.get("PAIR_METHOD", "").lower() == "dcpo":
++            from src.protocol.dcpo_boundary import batch_confidence_boundaries
++
++            cpos_list = batch_confidence_boundaries(
++                data.batch["responses"], data.batch["response_mask"], self.tokenizer
++            )
++            for i, score in enumerate(scores):
++                cur_response_length = int(response_length[i].item())
++                if cur_response_length <= 0:
++                    continue
++                cpos = min(int(cpos_list[i]), cur_response_length - 1)
++                # any index != cpos carries the answer stream; 0 unless cpos itself is 0
++                apos = 0 if cpos != 0 else min(1, cur_response_length - 1)
++                reward_tensor[i, cpos] = score["dcpo_calibration"]
++                if apos != cpos:
++                    reward_tensor[i, apos] = score["dcpo_accuracy"]
++                for key, value in score.items():
++                    reward_metrics[key].append(value)
++                reward_metrics["dcpo_confidence_pos"].append(float(cpos))
++            return reward_tensor, reward_metrics
++
+         for i, score in enumerate(scores):
+             cur_response_length = int(response_length[i].item())
+             reward_tensor[i, cur_response_length - 1] = score["overall"]
+--- a/verl/workers/rollout/vllm_rollout_spmd.py
++++ b/verl/workers/rollout/vllm_rollout_spmd.py
+@@ -1,4 +1,6 @@
+ 
++import copy
++import hashlib
+ import os
+ from contextlib import contextmanager
+ from typing import Any, Optional, Union
+@@ -13,6 +15,14 @@
+ from ...protocol import DataProto
+ from ...utils import torch_functional as VF
+ from ...utils.dataset import process_image, process_video
++
++
++def _pv2_prompt_seed(experiment_seed: int, epoch: int, schedule_row_id: str) -> int:
++    """PROTOCOL_v2 per-prompt rollout request seed (inline copy of
++    src.protocol.seed_derivation.prompt_request_seed; verified equal by a parity test, so a
++    PYTHONPATH quirk in a Ray worker cannot desync it). s = h(protocol,seed,epoch,row_id)."""
++    h = hashlib.sha256(f"protocol_v2|rollout|{experiment_seed}|{epoch}|{schedule_row_id}".encode()).digest()
++    return int.from_bytes(h[:8], "big") & ((1 << 32) - 1)
+ from ...utils.torch_dtypes import PrecisionType
+ from .base import BaseRollout
+ from .config import RolloutConfig
+@@ -62,7 +72,7 @@
+         tokenizer: PreTrainedTokenizer,
+         processor: Optional[ProcessorMixin],
+     ):
+-        
++
+         super().__init__()
+         self.rank = int(os.getenv("RANK", "0"))
+         self.config = config
+@@ -163,10 +173,46 @@
+         else:
+             vllm_inputs = [{"prompt_token_ids": list(raw_prompt_ids)} for raw_prompt_ids in batch_raw_prompt_ids]
+ 
++        if not getattr(self, "_pv2_audited", False):
++            import inspect as _insp
++            print(f"[pv2-audit] rollout module = {_insp.getfile(type(self))} | "
++                  f"PROTOCOL_V2_EXPERIMENT_SEED={os.environ.get('PROTOCOL_V2_EXPERIMENT_SEED')} "
++                  f"PAIR_METHOD={os.environ.get('PAIR_METHOD')}", flush=True)
++            self._pv2_audited = True
+         with self.update_sampling_params(**prompts.meta_info):
+-            completions: list[RequestOutput] = self.inference_engine.generate(
+-                prompts=vllm_inputs, sampling_params=self.sampling_params, use_tqdm=self.use_tqdm
+-            )
++            # PROTOCOL_v2 patch #2: per-prompt SamplingParams(seed=s, n=G). The per-prompt
++            # request seed s = h(protocol,exp_seed,epoch,schedule_row_id) controls that prompt's
++            # whole G stream (rollout_idx 0..G-1 = vLLM's stable output order). A single shared
++            # seed (v1 seed=1) would not put the experiment seed into any prompt. If vLLM cannot
++            # accept a per-prompt SamplingParams list, FAIL CLOSED (never fall back to global).
++            _sp_arg = self.sampling_params
++            _srids = prompts.non_tensor_batch.get("schedule_row_id")
++            _epochs = prompts.non_tensor_batch.get("epoch")
++            _exp_seed = os.environ.get("PROTOCOL_V2_EXPERIMENT_SEED")
++            if _srids is not None and _exp_seed is not None:
++                _es = int(_exp_seed)
++                _per_prompt = []
++                for _k in range(len(vllm_inputs)):
++                    _s = _pv2_prompt_seed(_es, int(_epochs[_k]), _srids[_k])
++                    _sp = copy.deepcopy(self.sampling_params)
++                    _sp.seed = _s
++                    _per_prompt.append(_sp)
++                if len(_per_prompt) != len(vllm_inputs):
++                    raise RuntimeError("PROTOCOL_v2 patch#2: per-prompt SamplingParams length mismatch")
++                _sp_arg = _per_prompt
++                for _k in range(min(3, len(_per_prompt))):
++                    print(f"[pv2-rollout] prompt {_k} schedule_row_id={_srids[_k]} "
++                          f"seed={_per_prompt[_k].seed} n={_per_prompt[_k].n}", flush=True)
++            try:
++                completions: list[RequestOutput] = self.inference_engine.generate(
++                    prompts=vllm_inputs, sampling_params=_sp_arg, use_tqdm=self.use_tqdm
++                )
++            except (TypeError, ValueError) as _e:
++                if isinstance(_sp_arg, list):
++                    raise RuntimeError("PROTOCOL_v2 patch#2 FAIL-CLOSED: vLLM rejected a per-prompt "
++                                       f"SamplingParams list ({_e}); refusing to fall back to a "
++                                       "batch-global seed (would repeat v1 seed=1 defect)")
++                raise
+             response_ids = [output.token_ids for completion in completions for output in completion.outputs]
+             response_ids = VF.pad_2d_list_to_length(
+                 response_ids, self.pad_token_id, max_length=self.config.response_length
+--- a/verl/workers/sharding_manager/fsdp_vllm.py
++++ b/verl/workers/sharding_manager/fsdp_vllm.py
+@@ -1,5 +1,6 @@
+ 
+ import inspect
++import os
+ import re
+ from typing import Iterable, Union
+ 
+@@ -42,7 +43,14 @@
+ 
+         self.torch_random_states = torch.cuda.get_rng_state()
+         gen_dp_rank = self.device_mesh["dp"].get_local_rank()
+-        torch.cuda.manual_seed(gen_dp_rank + 1000)
++        if os.environ.get("PROTOCOL_VERSION") == "protocol_v2":
++            raw_seed = os.environ.get("PROTOCOL_V2_TORCH_CUDA_SEED")
++            if raw_seed is None:
++                raise RuntimeError("PROTOCOL_v2 generation CUDA seed is missing")
++            generation_seed = int(raw_seed)
++        else:
++            generation_seed = gen_dp_rank + 1000
++        torch.cuda.manual_seed(generation_seed)
+         self.gen_random_states = torch.cuda.get_rng_state()
+         torch.cuda.set_rng_state(self.torch_random_states)
+ 

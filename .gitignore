@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+.venv/
+
+# Datasets and model weights are never committed (see docs/datasets.md, docs/third-party.md)
+/data/
+/model/
+experiment/third_party/
+
+# Generated artifacts: manifests, feature caches, predictions, fitted heads, results, logs
+experiment/manifests/
+experiment/pair_manifests/
+experiment/corruption_manifests/
+experiment/corrupted_images/
+experiment/artifacts/
+experiment/raw_predictions/
+experiment/metrics/
+experiment/reports/
+experiment/runs*/
+experiment/logs/
+experiment/cache/
+experiment/medgemma_probe/runs/
+experiment/medgemma_probe/grounding_*/
+figures/
+*.log
+
+experiment/medgemma_probe/manifests/
+/weights/
+*.safetensors
+*.pt
+*.npz
+*.jsonl
+.env
+
+# Local downloads and packaging
+*.zip
+/huggingface/

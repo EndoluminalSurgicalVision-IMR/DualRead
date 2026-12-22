@@ -1,0 +1,8 @@
+# Base: no SLAKE RL. Shared prompt/parser/greedy decoding.
+# Not trained; produces greedy + G=8 sampled rollouts for the confidence-support
+# and PAIR active-rate gates using sampling seeds 17/29/43 (Phase 0).
+_meta:
+  method: base
+  track: Base
+  trainable: false
+  sampling_seeds: [17, 29, 43]

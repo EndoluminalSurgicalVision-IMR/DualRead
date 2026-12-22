@@ -1,0 +1,11 @@
+# RLCR -- correctness + pointwise Brier. Track A. lambda_cal=1.0.
+_meta:
+  method: rlcr
+  track: A
+worker:
+  reward:
+    reward_type: batch
+    reward_function: src/rewards/rlcr.py:compute_score
+method:
+  lambda_cal: 1.0
+  lambda_pair: 0.0

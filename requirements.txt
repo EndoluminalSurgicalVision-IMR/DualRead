@@ -1,0 +1,13 @@
+# Core inference, calibration and smoke tests, Python 3.11
+torch==2.8.0
+torchvision==0.23.0
+transformers==4.57.0
+huggingface-hub>=0.34,<1
+qwen-vl-utils==0.0.14
+safetensors>=0.5.3
+sentencepiece>=0.2.0
+protobuf>=4.25
+Pillow>=10
+numpy>=1.26,<2.3
+scipy>=1.11
+PyYAML>=6

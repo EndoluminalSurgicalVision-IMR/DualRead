@@ -1,0 +1,11 @@
+# RLVR -- correctness-only GRPO. Track A.
+_meta:
+  method: rlvr
+  track: A
+worker:
+  reward:
+    reward_type: batch
+    reward_function: src/rewards/rlvr.py:compute_score
+method:
+  lambda_cal: 0.0
+  lambda_pair: 0.0

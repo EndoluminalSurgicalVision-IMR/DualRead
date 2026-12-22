@@ -1,0 +1,30 @@
+# VL-Calibration, faithful-adapted. Track B.
+# Dual confidence + token shaping + clean/augmented vision-KL; native policy KL 1e-4.
+# Extra augmented-image forward is a constitutive cost, metered separately.
+_meta:
+  method: vl_calibration
+  track: B
+data:
+  format_prompt: configs/prompts/vl_calibration_native.jinja
+algorithm:
+  use_token_shaping: true
+  use_on_perception: true
+  compute_vision_kl: true
+  token_shaping_weight_min: 0.9
+  token_shaping_weight_max: 1.1
+  disable_kl: false
+  use_kl_loss: true
+  kl_coef: 0.0001
+worker:
+  reward:
+    reward_type: batch
+    reward_function: src/rewards/vl_calibration_medvqa.py:compute_score
+method:
+  # frozen native reward component weights
+  w_accuracy: 1.0
+  w_holistic_brier: 2.0
+  w_format: 0.4
+  w_vision_conf_cal: 0.4
+  w_vision_entropy: 0.0
+  w_vision_kl: 0.0
+  soft_label_source: combined

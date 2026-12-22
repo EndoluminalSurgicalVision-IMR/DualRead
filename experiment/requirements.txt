@@ -1,0 +1,26 @@
+# Analysis environment (CPU-only): manifest building, probe fitting, metrics, statistics
+# and result tables.  Everything downstream of hidden-state extraction runs here.
+numpy>=1.24
+scipy>=1.10           # temperature fitting, Clopper-Pearson exact bound
+pyyaml>=6.0
+pillow>=10.0          # image contract / manifest building (imported lazily)
+pandas>=2.0           # parquet predictions / metrics IO
+pyarrow>=14.0
+pytest>=7.0           # optional: run_parity_tests.py also works without pytest
+
+# Probe fitting and hidden-state loading also need torch; CPU is enough for fitting:
+#   torch>=2.4
+
+# The training / generation backend is a SEPARATE environment, built by
+# scripts/backend_build_env.sh and pinned to the versions used in the paper:
+#   python 3.11 - torch 2.8.0+cu128 - transformers 4.57.0 - vllm 0.11.0 - ray 2.56.0
+#   verl 0.3.3.dev0 (the pinned VL-Calibration fork, editable install)
+#   attention kernel SDPA -- flash-attn is deliberately NOT installed, so the kernel is
+#   identical for every method.
+# Extra runtime deps there: qwen-vl-utils and a CLIP implementation (hard-negative image
+# selection).
+#
+# A third, optional `official-parity` environment holds each baseline's own upstream deps
+# and is used ONLY for reward/advantage parity tests -- never for cross-method training.
+
+matplotlib>=3.7  # reliability diagrams

@@ -1,0 +1,31 @@
+Examine the medical image and answer the question.
+
+Reply with ALL FIVE parts below, in this order, using these exact tags:
+<vision>what you actually see in the image, at most two sentences</vision>
+<reasoning>why that supports your answer, at most two sentences</reasoning>
+<answer>the final answer only: a single word or a short phrase</answer>
+<analysis>one short sentence</analysis>
+<confidence><vision_confidence>N</vision_confidence><reasoning_confidence>N</reasoning_confidence></confidence>
+
+All five parts are required. Do not stop after the reasoning.
+The last part must contain BOTH inner tags. Never write a single number such as
+<confidence>9</confidence> -- it must be
+<confidence><vision_confidence>8</vision_confidence><reasoning_confidence>6</reasoning_confidence></confidence>,
+where the first integer is how confident you are in what you saw and the second is how
+confident you are in the reasoning. Both are integers from 0 to 10.
+Write your own content, never copy this template.
+
+{{ content }}
+{# VL-Calibration mechanism UNCHANGED vs the pinned upstream commit
+   (third_party/vl_calibration/examples/reward_function/decouple.py): dual vision/reasoning
+   confidences as integers 0-10, holistic confidence via the frozen harmonic aggregation in
+   parser.harmonic_confidence, plus token shaping and clean/augmented vision reverse-KL.
+   <vision>...</vision> is load-bearing: the fork's vision-entropy / vision-KL extraction
+   searches for those literal tags (batch_compute_vision_kl vision_start_str/vision_end_str).
+
+   ADAPTED (2026-07-21, approved): the answer delimiter is <answer>...</answer> instead of
+   upstream's \boxed{...}. Qwen3-VL-2B never emitted \boxed{} (0/8 under every prompt variant),
+   so z was identically 0 and GRPO had no relative signal to bootstrap from; the same backbone
+   complies with <answer> tags, which is how Track A reaches 0.64 accuracy. parse_vl_native
+   still accepts \boxed{} first, so upstream-format fixtures keep parsing. `{{ content }}`
+   injects the question + image placeholder required by verl/vLLM. #}

@@ -1,38 +1,47 @@
-# Separating Capability from Confidence: Grounded Dual-State Calibration for GRPO-Trained Medical Vision-Language Models
+# DualRead
 
-[![arXiv](https://img.shields.io/badge/arXiv-2609.06419-b31b1b.svg)](https://arxiv.org/abs/2609.06419)
+**Separating Capability from Confidence: Grounded Dual-State Calibration for GRPO-Trained Medical Vision-Language Models**  
+AAAI 2027 · Yangyang Xie\*, Ke Hao\*, Jiaqi Liu, Yun Gu†, Xinglin Zhang†  
+\* Equal contribution · † Corresponding authors
 
-Yangyang Xie, Ke Hao, Jiaqi Liu, Yun Gu, Xinglin Zhang
+[Paper](https://arxiv.org/abs/2609.06419) · [Training and evaluation](docs/training.md) · [Figure 4 and Table 3](docs/reproducibility.md)
 
-## Overview
+DualRead estimates the probability that a medical VQA model answered correctly.
+It reads the frozen model's state at the end of the prompt and its visual evidence
+after answering. The [two-branch reader](dualread/reader.py) combines the two
+calibrated scores with equal weight in log-odds space. The generated answer stays unchanged.
 
-Medical vision-language models need confidence that reflects both answer
-correctness and patient-specific visual evidence. **DualRead** freezes the
-GRPO-trained actor and reads reliability from its internal states before
-answering (solvability) and after (assessment of the answer and its visual
-support). We also introduce **CCG-AUC**, which measures whether confidence drops
-when a real-image substitution flips a correct answer to an incorrect one.
-Across two VLM backbones and medical VQA benchmarks, DualRead improves calibration
-while preserving answer accuracy.
+## Quick start
 
-## Code
+Use Python 3.11 and a PyTorch build for your hardware. From the repository root, run
 
-> **Code coming soon.** The official implementation of DualRead and the CCG-AUC
-> evaluation protocol are being cleaned up and will be released in this
-> repository.
-
-## Citation
-
-If you find this work useful, please cite:
-
-```bibtex
-@misc{xie2026separatingcapabilityconfidencegrounded,
-      title={Separating Capability from Confidence: Grounded Dual-State Calibration for GRPO-Trained Medical Vision-Language Models}, 
-      author={Yangyang Xie and Ke Hao and Jiaqi Liu and Yun Gu and Xinglin Zhang},
-      year={2026},
-      eprint={2609.06419},
-      archivePrefix={arXiv},
-      primaryClass={cs.CV},
-      url={https://arxiv.org/abs/2609.06419}, 
-}
+```bash
+python -m pip install -r requirements.txt
+python -m dualread.smoke_test
 ```
+
+The test runs on CPU with synthetic inputs. For inference, use a complete seed
+folder from **DualRead-Qwen3-VL-2B** or **DualRead-MedGemma-1.5-4B**.
+Point `--checkpoint` at the directory containing `seed-43/` and supply your own image.
+
+```bash
+python infer.py --checkpoint weights/qwen --seed 43 --image example.png \
+  --question "Which imaging modality was used?"
+```
+
+The JSON fields `answer` and `dualread` give the answer and its estimated probability of correctness.
+See [checkpoint layout and Hub usage](docs/usage.md) for other seeds, MedGemma and paired evaluation.
+
+## Reproducing the paper
+
+The default is `two_branch`. Add `--variant legacy_with_decoder_stats` for the earlier reader.
+On saved features, the earlier reader matches all eight DualRead labels in Figure 4.
+In Table 3, four DualRead cells match only the default reader, four only the earlier reader and four both.
+The [comparison](docs/reproducibility.md) lists each difference and one unresolved Self-probing label.
+Run `python docs/check_report.py` to check the reported arithmetic from the two CSV files.
+
+[Datasets](docs/datasets.md) · [Experiment setup](docs/setup.md) · [Export checks](EXPORT_CHECKS.md) · [Citation](CITATION.cff)
+
+For research use. The confidence score measures agreement with the benchmark grader.
+Clinical safety has not been established. The [Apache 2.0 license](LICENSE) covers the code.
+[Separate terms](docs/third-party.md) apply to models, datasets and third-party components.
