@@ -27,10 +27,16 @@ See the [comparison with the camera-ready paper](reproducibility.md) for run-spe
 
 ## 2. Install
 
-Use separate training and analysis environments. Splitting them is what keeps
-the attention kernel and generation stack frozen across every method.
+For [inference with released checkpoints](usage.md), install the root
+`requirements.txt` in a fresh environment. It pins Transformers
+[4.57.1](https://github.com/huggingface/transformers/releases/tag/v4.57.1),
+which fixes an installation issue in [4.57.0](https://pypi.org/project/transformers/4.57.0/).
 
-First complete the [backend setup](../experiment/backend/README.md) from the repository root.
+For training, keep the backend separate from inference and analysis. The paper
+used Transformers 4.57.0. The [pinned VL-Calibration checkout](https://github.com/Mr-Loevan/VL-Calibration/blob/d38e15869d3a95d5d0c8fa1627d9745e490685d6/requirements.txt#L18)
+requires Transformers at or below 4.57.0, so the backend script keeps that exact
+version. An installer may warn that this release was yanked.
+Start with the [backend setup](../experiment/backend/README.md) from the repository root.
 
 **a. Backend environment** — verl + vLLM; runs all training, generation and hidden-state
 extraction. Python 3.11, torch 2.8.0+cu128, transformers 4.57.0, vLLM 0.11.0, ray 2.56.0,

@@ -71,7 +71,7 @@ def test_recordlike_getter_and_hf_messages_match_for_dataclass_and_dict():
     engine.instruction = "frozen instruction"
     assert engine._messages(rec) == engine._messages(raw)
     msg = engine._messages(rec)[0]["content"]
-    assert msg[0]["image"] == "/repo/data/images/q1.jpg"
+    assert Path(msg[0]["image"]).as_posix() == "/repo/data/images/q1.jpg"
     assert "Question q1?" in msg[1]["text"]
 
     no_image = dict(raw, omit_image=True)
