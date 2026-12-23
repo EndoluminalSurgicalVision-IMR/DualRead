@@ -20,12 +20,15 @@ python -m pip install -r requirements.txt
 python -m dualread.smoke_test
 ```
 
-The test runs on CPU with synthetic inputs. For inference, use a complete seed
-folder from **DualRead-Qwen3-VL-2B** or **DualRead-MedGemma-1.5-4B**.
-Point `--checkpoint` at the directory containing `seed-43/` and supply your own image.
+The test runs on CPU with synthetic inputs. For inference, choose a checkpoint on Hugging Face.
+
+- [DualRead-Qwen3-VL-2B](https://huggingface.co/loliiipop/DualRead-Qwen3-VL-2B) is available without signing in.
+- [DualRead-MedGemma-1.5-4B](https://huggingface.co/loliiipop/DualRead-MedGemma-1.5-4B) requires accepting the HAI-DEF terms on the model page and signing in with `hf auth login`.
+
+This example downloads the Qwen actor and default reader for seed 43. Replace `example.png` with your own image.
 
 ```bash
-python infer.py --checkpoint weights/qwen --seed 43 --image example.png \
+python infer.py --repo-id loliiipop/DualRead-Qwen3-VL-2B --seed 43 --image example.png \
   --question "Which imaging modality was used?"
 ```
 

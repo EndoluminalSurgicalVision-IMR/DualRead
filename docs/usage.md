@@ -22,9 +22,17 @@ The offline smoke test fits a small synthetic reader, reloads its weights and ch
 
 The default reader uses the prompt state for PSR and the answer state and image features for PER. The earlier reader fits a decoder-statistics residual before the visual residual. See the [Figure 4 and Table 3 comparison](reproducibility.md).
 
-The two model collections are **DualRead-Qwen3-VL-2B** and **DualRead-MedGemma-1.5-4B**.
-Each contains a frozen RLVR actor and two matched readers per seed (17, 29 and 43).
-Point `--checkpoint` to a local collection root. A single complete seed folder under that root is sufficient.
+Each Hugging Face repository contains a frozen RLVR actor and two matched readers per seed (17, 29 and 43).
+Use `--repo-id` to download the files for the selected seed and reader. To reproduce the release, pass the corresponding commit to `--revision`.
+
+| Model | `--repo-id` | `--revision` |
+|---|---|---|
+| [Qwen3-VL-2B](https://huggingface.co/loliiipop/DualRead-Qwen3-VL-2B) | `loliiipop/DualRead-Qwen3-VL-2B` | `ba32170257966d551fb6f6cd1d76d13cb3a68873` |
+| [MedGemma-1.5-4B](https://huggingface.co/loliiipop/DualRead-MedGemma-1.5-4B) | `loliiipop/DualRead-MedGemma-1.5-4B` | `17e4f9f633b4e6728e5bb0aaed9d303bc87f8dcf` |
+
+For MedGemma, accept the HAI-DEF terms on its model page and run `hf auth login` with the same account.
+For local inference, use `--checkpoint` in place of `--repo-id` and omit `--revision`.
+Point it to the directory containing `seed-43/` in this example. A single complete seed folder is sufficient.
 
 ```text
 weights/qwen/
@@ -50,9 +58,7 @@ python infer.py --checkpoint weights/qwen --seed 43 --image ./example.png \
   --question "Which imaging modality was used?" --variant legacy_with_decoder_stats
 ```
 
-Supply your own image. For Hub downloads, replace `--checkpoint weights/qwen` with `--repo-id "$HF_REPO"`, where `HF_REPO` is the published owner/name. Use `--revision` to pin a Hub commit.
-For MedGemma, accept its access terms and authenticate with Hugging Face first.
-For full integrity checks run `sha256sum -c SHA256SUMS` inside the downloaded collection.
+Supply your own image. If you downloaded the entire repository, run `sha256sum -c SHA256SUMS` at its root to verify the files.
 Always keep an actor and its reader from the same run together.
 
 The JSON output identifies the variant and contains the original response, parsed answer, validity indicators, PSR and PER probabilities, and `dualread` in [0, 1].
